@@ -6,6 +6,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 from elasticsearch8 import Elasticsearch
 
+from elastic_logs_validator.validators.template_provision_validator import TemplateProvisioningValidator
 from elastic_logs_validator.validators.volume_validator import (
     StreamVolumeValidator,
     VolumeValidationReport,
@@ -80,6 +81,21 @@ def parse_args() -> argparse.Namespace:
 
 logger = logging.getLogger(__name__)
 
+def print_template_report(template_report) -> None:
+    total_templates = len(template_report.active) + len(template_report.unprovisioned)
+    logger.info("--- Template Provisioning Summary ---")
+    logger.info(
+        "Total: %d | Has Stream: %d | Missing Stream: %d",
+        total_templates,
+        len(template_report.active),
+        len(template_report.unprovisioned),
+    )
+
+    for item in template_report.active:
+        logger.info("  └─ HAS_STREAM:     %s -> %s", item.template_name, ", ".join(item.matched_streams))
+
+    for item in template_report.unprovisioned:
+        logger.warning("  └─ MISSING_STREAM: %s (patterns: %s)", item.template_name, ", ".join(item.index_patterns))
 
 def print_age_report(report: AgeValidationReport) -> None:
     """
@@ -247,10 +263,15 @@ def main() -> None:
     assets_path = Path(__file__).parent / "assets"
     schema = load_schema(assets_path / "app_config_schema.json")
     config = load_config("./config.json", schema=schema)
+    
+    stream_patterns = [s.stream for s in config.streams]
+    
 
     client = Elasticsearch(host, api_key=api_key)
     collector = StreamMetadataCollector(client=client)
     snapshot = collector.collect(config.streams)
+    templates = collector.fetch_datastream_templates(name_patterns=stream_patterns)
+    existing_streams = list(snapshot.state_map.keys())
 
     # Handle missing targets
     if snapshot.missing_patterns:
@@ -260,10 +281,15 @@ def main() -> None:
     sampler = StreamSampler(client=client)
     samples = sampler.sample(snapshot.state_map, config=config)
 
+    template_validator = TemplateProvisioningValidator()
+    template_report = template_validator.validate(
+        templates=templates,
+        existing_streams=existing_streams,
+    )
+
     age_validator = StreamAgeValidator(default_stale_hours=config.default_stale)
     age_report = age_validator.validate(state_map=snapshot.state_map, config=config)
 
-    # 3. Validate types against live stream mapping
     type_validator = StreamTypeValidator(client=client, required_fields=required_fields)
     type_report = type_validator.validate(samples)
 
@@ -272,6 +298,7 @@ def main() -> None:
         stream_names=list(samples.keys()), window_days=7, config=config
     )
 
+    print_template_report(template_report)
     print_age_report(age_report)
     print_type_report(type_report)
     print_volume_report(volume_report)

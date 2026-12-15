@@ -4,6 +4,7 @@ from typing import Any
 from elasticsearch8 import Elasticsearch, NotFoundError
 
 from elastic_logs_validator.utils import parse_es_timestamp
+from elastic_logs_validator.validators.template_provision_validator import IndexTemplateInfo
 
 from .types import StreamConfig, StreamState
 
@@ -155,3 +156,42 @@ class StreamMetadataCollector:
             )
 
         return states
+
+    def fetch_datastream_templates(
+        self,
+        name_patterns: list[str],
+    ) -> list[IndexTemplateInfo]:
+        """Fetches composable index templates with a data_stream block."""
+        cleaned = [p.strip() for p in name_patterns if p.strip()]
+        if not cleaned:
+            raise ValueError("name_patterns must contain at least one non-empty pattern")
+
+        seen: dict[str, IndexTemplateInfo] = {}
+
+        for pattern in cleaned:
+            try:
+                # NOTE: `name` filters by index template metadata name, not `index_patterns`.
+                # Works with shared suffix/wildcard patterns (e.g. `*-dev-v1`), but will miss
+                # templates if `config.streams` uses full concrete stream names that differ
+                # from the template name (e.g. `audit-foo-dev-v1` vs `foo-dev-v1`).
+                res = self.client.indices.get_index_template(name=pattern)
+            except NotFoundError:
+                continue
+
+            for entry in res.get("index_templates", []):
+                name = entry["name"]
+                if name in seen:
+                    continue
+
+                template_def = entry.get("index_template", {})
+                if "data_stream" not in template_def:
+                    continue
+                if template_def.get("_meta", {}).get("managed", False):
+                    continue
+
+                seen[name] = IndexTemplateInfo(
+                    name=name,
+                    index_patterns=template_def.get("index_patterns", []),
+                )
+
+        return list(seen.values())
